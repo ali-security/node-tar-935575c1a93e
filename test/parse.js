@@ -955,3 +955,68 @@ t.test('max decompression ratio', async t => {
 
   t.end()
 })
+
+t.test('pax size must be a safe non-negative integer', t => {
+  const paxRecord = rec => {
+    let len = rec.length + 2
+    while (String(len).length + 1 + rec.length !== len) {
+      len = String(len).length + 1 + rec.length
+    }
+    return `${len} ${rec}`
+  }
+
+  for (const v of [
+    'Infinity',
+    '1e400',
+    '9'.repeat(400),
+    '9007199254740993',
+    '1.5',
+    '0x10',
+    '-0',
+  ]) {
+    t.test(v.length > 20 ? `${v.length} digits` : v, t => {
+      const body = paxRecord(`size=${v}\n`)
+      const data = makeTar([
+        {
+          path: 'PaxHeader/hidden',
+          type: 'ExtendedHeader',
+          size: body.length,
+        },
+        body,
+        {
+          path: 'hidden',
+          type: 'File',
+          size: 5,
+        },
+        'hello',
+        {
+          path: 'next',
+          type: 'File',
+          size: 3,
+        },
+        'abc',
+        '',
+        '',
+      ])
+      const entries = []
+      const p = new Parse({
+        onentry: entry => {
+          const e = { path: entry.path, size: entry.size, body: '' }
+          entries.push(e)
+          entry.on('data', c => (e.body += c))
+        },
+      })
+      p.on('end', () => {
+        // the bogus pax size is ignored, so the header size is used and
+        // the following entry is not swallowed into the first one's body
+        t.same(entries, [
+          { path: 'hidden', size: 5, body: 'hello' },
+          { path: 'next', size: 3, body: 'abc' },
+        ])
+        t.end()
+      })
+      p.end(data)
+    })
+  }
+  t.end()
+})

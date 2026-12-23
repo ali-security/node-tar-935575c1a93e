@@ -3524,6 +3524,7 @@ t.test('GHSA-qffp-2rhf-9h96 drive-relative path with .. escape', t => {
       ['TAR_ENTRY_ERROR', "path contains '..'"],
       ['TAR_ENTRY_ERROR', "path contains '..'"],
       ['TAR_ENTRY_INFO', 'stripping C: from absolute path'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory'],
     ])
 
     // hardlinks should not have been created
@@ -3543,13 +3544,10 @@ t.test('GHSA-qffp-2rhf-9h96 drive-relative path with .. escape', t => {
     // a drive-relative path without '..' is still extracted with root stripped
     t.equal(fs.readFileSync(path.resolve(cwd, 'foo'), 'utf8'), 'd')
 
-    // symlinks with drive-relative '..' are left alone, like any
-    // other relative symlink
-    const symPath = path.resolve(cwd, 'winrootdotslink')
-    t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
-    if (!isWindows) {
-      t.equal(normPath(fs.readlinkSync(symPath)), 'c:..\\foo\\bar')
-    }
+    // a symlink whose drive-relative target escapes the extraction
+    // directory once the root is stripped is not created
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'winrootdotslink')),
+      'escaping symlink is not created')
     t.end()
   }
 
@@ -3653,6 +3651,158 @@ t.test('GHSA-qffp-2rhf-9h96 recognize repeated drive roots with ..', t => {
       onwarn: (c, w) => warnings.push([c, w]),
     }).end(data)
     check(dir, warnings, t)
+  })
+
+  t.end()
+})
+
+t.test('GHSA-9ppj-qmqm-q256 drive-relative symlink linkpath escape', t => {
+  // a drive-relative symlink target only reveals its '..' portion once
+  // the root is stripped, so a symlink that escapes the extraction
+  // directory that way must be rejected
+  const dir = t.testdir()
+  const out = path.resolve(dir, 'out')
+  mkdirp.sync(out)
+
+  // Windows drive-relative path with multiple dotdot that escapes
+  const escapeExploitTar = Buffer.alloc(512 + 1024)
+  new Header({
+    path: 'a/winrootdotsescapelink',
+    type: 'SymbolicLink',
+    linkpath: 'c:..\\..\\..\\..\\foo\\bar',
+  }).encode(escapeExploitTar, 0)
+
+  // escaping symlink after root strip should be rejected
+  t.test('async escape', t => {
+    const warnings = []
+    const escapeOut = path.resolve(out, 'async_escape')
+    mkdirp.sync(escapeOut)
+    new Unpack({
+      cwd: escapeOut,
+      preservePaths: false,
+      onwarn: (c, w) => warnings.push([c, w]),
+    }).on('end', () => {
+      t.strictSame(warnings, [
+        ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory'],
+      ])
+      t.throws(
+        () => fs.lstatSync(path.resolve(escapeOut, 'a/winrootdotsescapelink')),
+        'escaping symlink is not created'
+      )
+      t.end()
+    }).end(escapeExploitTar)
+  })
+
+  // escaping symlink after root strip should be rejected
+  t.test('sync escape', t => {
+    const warnings = []
+    const escapeOut = path.resolve(out, 'sync_escape')
+    mkdirp.sync(escapeOut)
+    new UnpackSync({
+      cwd: escapeOut,
+      preservePaths: false,
+      onwarn: (c, w) => warnings.push([c, w]),
+    }).end(escapeExploitTar)
+    t.strictSame(warnings, [
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory'],
+    ])
+    t.throws(
+      () => fs.lstatSync(path.resolve(escapeOut, 'a/winrootdotsescapelink')),
+      'escaping symlink is not created'
+    )
+    t.end()
+  })
+
+  t.end()
+})
+
+t.test('GHSA-9ppj-qmqm-q256 drive-relative symlink linkpath variants', t => {
+  const data = makeTar([
+    // the advisory's proof of concept, with forward slashes
+    {
+      path: 'a/b/l',
+      type: 'SymbolicLink',
+      linkpath: 'C:../../../target.txt',
+    },
+    // a bare drive-relative parent directory
+    {
+      path: 'dotdotlink',
+      type: 'SymbolicLink',
+      linkpath: 'c:..',
+    },
+    // repeated drive roots
+    {
+      path: 'a/dbllink',
+      type: 'SymbolicLink',
+      linkpath: 'C:C:../../x',
+    },
+    // only escapes once the entry's own root is stripped as well
+    {
+      path: '/rootedlink',
+      type: 'SymbolicLink',
+      linkpath: 'c:../x',
+    },
+    // a drive-relative target that stays inside is still extracted
+    {
+      path: 'a/b/benign',
+      type: 'SymbolicLink',
+      linkpath: 'c:x/../y',
+    },
+    '',
+    '',
+  ])
+
+  const check = (t, dir, cwd, warnings) => {
+    t.strictSame(warnings, [
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+        'C:../../../target.txt'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'c:..'],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory',
+        'C:C:../../x'],
+      ['TAR_ENTRY_INFO', 'stripping / from absolute path', undefined],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'c:../x'],
+    ])
+
+    // escaping symlinks should not have been created
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'a/b/l')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'dotdotlink')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'a/dbllink')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'rootedlink')))
+
+    // the file outside of the extraction directory is untouched
+    t.equal(fs.readFileSync(path.resolve(dir, 'target.txt'), 'utf8'),
+      'ORIGINAL DATA')
+
+    // a drive-relative symlink that resolves inside is still created
+    const symPath = path.resolve(cwd, 'a/b/benign')
+    t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
+    if (!isWindows) {
+      t.equal(fs.readlinkSync(symPath), 'c:x/../y')
+    }
+    t.end()
+  }
+
+  t.test('async', t => {
+    const warnings = []
+    const dir = t.testdir({ 'target.txt': 'ORIGINAL DATA', out: {} })
+    const cwd = path.resolve(dir, 'out')
+    new Unpack({
+      cwd,
+      onwarn: (c, w, d) => warnings.push([c, w, d.linkpath]),
+    })
+      .on('close', () => check(t, dir, cwd, warnings))
+      .end(data)
+  })
+
+  t.test('sync', t => {
+    const warnings = []
+    const dir = t.testdir({ 'target.txt': 'ORIGINAL DATA', out: {} })
+    const cwd = path.resolve(dir, 'out')
+    new UnpackSync({
+      cwd,
+      onwarn: (c, w, d) => warnings.push([c, w, d.linkpath]),
+    }).end(data)
+    check(t, dir, cwd, warnings)
   })
 
   t.end()

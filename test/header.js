@@ -667,3 +667,43 @@ t.test('no negative size', t => {
   t.equal(i.size, null)
   t.end()
 })
+
+t.test('local extended header wins over global extended header', t => {
+  const data = new Header({
+    path: 'x',
+    type: 'File',
+    size: 1,
+    uid: 501,
+  })
+  data.encode()
+  const h = new Header(data.block, 0, {
+    uid: 1,
+    size: 1024,
+    foo: 'local',
+  }, {
+    uid: 2,
+    size: 512,
+    foo: 'global',
+    bar: 'global bar',
+  })
+  t.equal(h.uid, 1)
+  t.equal(h.size, 1024)
+  t.equal(h.foo, 'local')
+  t.equal(h.bar, 'global bar')
+
+  const g = new Header(data.block, 0, null, { uid: 2, size: 512 })
+  t.equal(g.uid, 2)
+  t.equal(g.size, 512)
+  t.end()
+})
+
+t.test('a NUL ends a name, also before a line break', t => {
+  for (const br of ['\n', '\r', '\u2028', '\u2029']) {
+    const data = new Header({ path: 'f', type: 'File', size: 0 })
+    data.encode()
+    data.block.write(`a\0b${br}c\0d`, 0)
+    t.equal(new Header(data.block).path, 'a',
+      `U+${br.charCodeAt(0).toString(16)}`)
+  }
+  t.end()
+})

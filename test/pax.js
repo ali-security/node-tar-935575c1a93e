@@ -358,3 +358,84 @@ t.test('no non-finite or unsafe size', t => {
   t.equal(Pax.parse('13 size=1000\n').size, 1000)
   t.end()
 })
+
+t.test('records are framed by their length', t => {
+  const rec = (k, v) => {
+    const tail = ` ${k}=${v}\n`
+    let n = Buffer.byteLength(tail) + 1
+    while (String(n).length + Buffer.byteLength(tail) !== n) {
+      n = String(n).length + Buffer.byteLength(tail)
+    }
+    return n + tail
+  }
+
+  // a newline in a value does not start a new record
+  const forged = Pax.parse(rec('comment', 'x\n24 path=forged-name.txt'))
+  t.equal(forged.comment, 'x\n24 path=forged-name.txt')
+  t.equal(forged.path, null)
+
+  // a path with a newline survives encode and parse
+  const path = '\u00e9\n21 path=package.json\n'
+  t.equal(Pax.parse(new Pax({ path }).encodeBody()).path, path)
+
+  // stop at the first malformed record
+  for (const [name, body] of [
+    ['no length', 'path=a\n'],
+    ['no space after the length', '9xpath=a\n'],
+    ['zero length', '0 path=a\n'],
+    ['length too long', '99 path=a\n'],
+    ['length too short', '3 path=a\n'],
+    ['no newline at the end of the record', '9 path=ab'],
+  ]) {
+    const parsed = Pax.parse(rec('comment', 'ok') + body + rec('path', 'later'))
+    t.equal(parsed.comment, 'ok', name)
+    t.equal(parsed.path, null, name)
+  }
+
+  // a NUL ends a value, also before a line break
+  for (const br of ['\n', '\r', '\u2028', '\u2029']) {
+    t.equal(Pax.parse(rec('path', `a\0b${br}c\0d`)).path, 'a',
+      `U+${br.charCodeAt(0).toString(16)}`)
+  }
+  t.end()
+})
+
+t.test('numbers are decimal digits only', t => {
+  const rec = s => {
+    let len = s.length + 2
+    while (String(len).length + 1 + s.length !== len) {
+      len = String(len).length + 1 + s.length
+    }
+    return `${len} ${s}`
+  }
+
+  // a leading zero is still a decimal number
+  t.equal(Pax.parse(rec('size=0512\n')).size, 512)
+  t.equal(Pax.parse(rec('uid=0077\n')).uid, 77)
+
+  for (const k of ['uid', 'gid', 'dev', 'ino', 'nlink']) {
+    const field = k === 'uid' || k === 'gid' ? k : `SCHILY.${k}`
+    t.equal(Pax.parse(rec(`${field}=1234\n`))[k], 1234, k)
+    for (const v of [
+      'Infinity',
+      '1e30',
+      '9'.repeat(400),
+      '-5',
+      '1.5',
+      'abc',
+      '0x10',
+    ]) {
+      t.equal(Pax.parse(rec(`${field}=${v}\n`))[k], null, `${k}=${v}`)
+    }
+  }
+  t.end()
+})
+
+t.test('ignore a time that is not a number', t => {
+  for (const k of ['atime', 'mtime', 'ctime']) {
+    const s = `${k}=abc\n`
+    t.equal(Pax.parse(`${s.length + 3} ${s}`)[k], null, k)
+  }
+  t.same(Pax.parse('20 mtime=1491436800\n').mtime, new Date('2017-04-06'))
+  t.end()
+})

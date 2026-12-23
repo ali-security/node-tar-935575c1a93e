@@ -1020,3 +1020,199 @@ t.test('pax size must be a safe non-negative integer', t => {
   }
   t.end()
 })
+
+t.test('an entry after a lone null block', t => {
+  const data = makeTar([
+    {
+      path: 'index.js',
+      type: 'File',
+      size: 6,
+    },
+    'first\n',
+    new Array(513).join('\0'),
+    {
+      path: 'index.js',
+      type: 'File',
+      size: 7,
+    },
+    'second\n',
+    '',
+    '',
+  ])
+
+  t.test('is read, with a warning', t => {
+    const entries = []
+    const warnings = []
+    const p = new Parse({
+      onwarn: (code, message) => warnings.push([code, message]),
+      onentry: entry => {
+        entries.push([entry.path, entry.size])
+        entry.resume()
+      },
+    })
+    p.on('end', () => {
+      t.same(entries, [['index.js', 6], ['index.js', 7]])
+      t.same(warnings, [['TAR_BAD_ARCHIVE', 'entry after a lone null block']])
+      t.end()
+    })
+    p.end(data)
+  })
+
+  t.test('is an error in strict mode', t => {
+    const p = new Parse({
+      strict: true,
+      onentry: entry => entry.resume(),
+    })
+    const errors = []
+    p.on('error', er => errors.push(er))
+    p.on('end', () => {
+      t.equal(errors.length, 1)
+      t.match(errors[0], {
+        message: 'TAR_BAD_ARCHIVE: entry after a lone null block',
+        tarCode: 'TAR_BAD_ARCHIVE',
+      })
+      t.end()
+    })
+    p.end(data)
+  })
+
+  t.test('no warning for a bad block after a null block', t => {
+    const bad = Buffer.alloc(512)
+    bad.write('not a header')
+    const warnings = []
+    const p = new Parse({
+      onwarn: (code, message) => warnings.push([code, String(message)]),
+    })
+    p.on('end', () => {
+      t.same(warnings.filter(w => /lone null block/.test(w[1])), [])
+      t.same(warnings[0], ['TAR_ENTRY_INVALID', 'checksum failure'])
+      t.end()
+    })
+    p.end(Buffer.concat([Buffer.alloc(512), bad, Buffer.alloc(1024)]))
+  })
+  t.end()
+})
+
+t.test('a PAX name wins over a GNU long name', t => {
+  const paxRecord = rec => {
+    let len = rec.length + 2
+    while (String(len).length + 1 + rec.length !== len) {
+      len = String(len).length + 1 + rec.length
+    }
+    return `${len} ${rec}`
+  }
+  const pax = (k, v) => {
+    const body = paxRecord(`${k}=${v}\n`)
+    return [
+      { path: 'PaxHeader/x', type: 'ExtendedHeader', size: body.length },
+      body,
+    ]
+  }
+  const gnu = (type, v) => [
+    { path: '././@LongLink', type, size: Buffer.byteLength(v) + 1 },
+    v + '\0',
+  ]
+  const link = { path: 'l', type: 'SymbolicLink', linkpath: 'hdr', size: 0 }
+  const file = { path: 'f', type: 'File', size: 0 }
+
+  const read = chunks => new Promise(res => {
+    const entries = []
+    const p = new Parse({
+      onentry: entry => {
+        entries.push([entry.path, entry.linkpath])
+        entry.resume()
+      },
+    })
+    p.on('end', () => res(entries))
+    p.end(makeTar([...chunks, '', '']))
+  })
+
+  t.test('PAX path, then GNU long path', async t => t.same(await read([
+    ...pax('path', 'pax'),
+    ...gnu('NextFileHasLongPath', 'gnu'),
+    file,
+  ]), [['pax', '']]))
+
+  t.test('GNU long path, then PAX path', async t => t.same(await read([
+    ...gnu('NextFileHasLongPath', 'gnu'),
+    ...pax('path', 'pax'),
+    file,
+  ]), [['pax', '']]))
+
+  t.test('GNU long path, PAX header without a path', async t =>
+    t.same(await read([
+      ...pax('uid', '7'),
+      ...gnu('NextFileHasLongPath', 'gnu'),
+      file,
+    ]), [['gnu', '']]))
+
+  t.test('PAX linkpath, then GNU long linkpath', async t => t.same(await read([
+    ...pax('linkpath', 'pax'),
+    ...gnu('NextFileHasLongLinkpath', 'gnu'),
+    link,
+  ]), [['l', 'pax']]))
+
+  t.test('GNU long linkpath, then PAX linkpath', async t => t.same(await read([
+    ...gnu('NextFileHasLongLinkpath', 'gnu'),
+    ...pax('linkpath', 'pax'),
+    link,
+  ]), [['l', 'pax']]))
+
+  t.test('GNU long linkpath, PAX header without a linkpath', async t =>
+    t.same(await read([
+      ...pax('uid', '7'),
+      ...gnu('NextFileHasLongLinkpath', 'gnu'),
+      link,
+    ]), [['l', 'gnu']]))
+
+  t.test('a NUL ends a GNU long name, also before a line break', async t => {
+    for (const br of ['\n', '\r', '\u2028', '\u2029']) {
+      const name = `a\0b${br}c\0d`
+      t.same(await read([
+        ...gnu('NextFileHasLongPath', name),
+        file,
+      ]), [['a', '']], `path U+${br.charCodeAt(0).toString(16)}`)
+      t.same(await read([
+        ...gnu('NextFileHasLongLinkpath', name),
+        link,
+      ]), [['l', 'a']], `linkpath U+${br.charCodeAt(0).toString(16)}`)
+    }
+  })
+  t.end()
+})
+
+t.test('a large PAX size does not apply to a meta entry', t => {
+  const big = 1024 * 1024 + 1
+  const paxRecord = rec => {
+    let len = rec.length + 2
+    while (String(len).length + 1 + rec.length !== len) {
+      len = String(len).length + 1 + rec.length
+    }
+    return `${len} ${rec}`
+  }
+  const sizeRecord = paxRecord(`size=${big}\n`)
+  const pathRecord = paxRecord('path=long-name\n')
+  const data = Buffer.concat([
+    makeTar([
+      { path: 'PaxHeader/x', type: 'ExtendedHeader', size: sizeRecord.length },
+      sizeRecord,
+      { path: 'PaxHeader/y', type: 'ExtendedHeader', size: pathRecord.length },
+      pathRecord,
+      { path: 'raw-name', type: 'File', size: big },
+    ]),
+    Buffer.alloc(512 * Math.ceil(big / 512)),
+    Buffer.alloc(1024),
+  ])
+  const entries = []
+  const p = new Parse({
+    onentry: entry => {
+      entries.push([entry.path, entry.size])
+      entry.resume()
+    },
+  })
+  p.on('end', () => {
+    t.same(entries, [['long-name', big]])
+    t.end()
+  })
+  p.end(data)
+})

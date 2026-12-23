@@ -222,3 +222,74 @@ t.test('entry without mode', t => {
 
   t.end()
 })
+
+t.test('extended headers do not apply to a meta entry', t => {
+  for (const type of [
+    'NextFileHasLongPath',
+    'NextFileHasLongLinkpath',
+    'ExtendedHeader',
+    'GlobalExtendedHeader',
+  ]) {
+    const h = new Header({
+      path: '././@LongLink',
+      uid: 501,
+      size: 512,
+      type,
+    })
+    h.encode()
+    const entry = new ReadEntry(new Header(h.block, 0, {
+      size: 1024 * 1024 + 1,
+      path: 'local-path',
+      uid: 1,
+    }, {
+      size: 0,
+      uid: 2,
+    }), { size: 1024 * 1024 + 1, path: 'local-path', uid: 1 },
+    { size: 0, uid: 2 })
+    t.match(entry, {
+      meta: true,
+      type,
+      path: '././@LongLink',
+      size: 512,
+      uid: 501,
+    }, type)
+  }
+  t.end()
+})
+
+t.test('local extended header wins, size and global are not slurped', t => {
+  const h = new Header({
+    path: 'raw.txt',
+    uid: 501,
+    size: 100,
+    type: 'File',
+    linkpath: '',
+  })
+  h.encode()
+  const ex = {
+    path: 'local.txt',
+    uid: 1,
+    size: 9999,
+    global: false,
+  }
+  const gex = {
+    path: 'global.txt',
+    linkpath: '../../etc/passwd',
+    uid: 2,
+    gid: 3,
+    size: 7777,
+    global: true,
+  }
+  const entry = new ReadEntry(h, ex, gex)
+  t.equal(entry.path, 'local.txt')
+  t.equal(entry.uid, 1)
+  t.equal(entry.gid, 3)
+  t.equal(entry.size, 100, 'size comes from the header')
+  t.equal(entry.remain, 100)
+  t.equal(entry.linkpath, '', 'global linkpath is ignored')
+  t.equal(entry.global, undefined, 'global flag is not slurped')
+
+  const local = new ReadEntry(h, { linkpath: 'local-link' }, null)
+  t.equal(local.linkpath, 'local-link', 'local linkpath is applied')
+  t.end()
+})

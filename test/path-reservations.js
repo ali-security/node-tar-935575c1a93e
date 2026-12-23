@@ -93,6 +93,29 @@ t.test('unicode shenanigans', t => {
   t.notOk(reserve([cafePath2], cafe2))
 })
 
+t.test('case folding shenanigans', t => {
+  // ligatures and other characters that case-insensitive filesystems
+  // (eg, macOS APFS) fold to the same name must collide
+  const lig = 'ﬀ'.normalize('NFC')
+  let didLig = false
+  const ligFn = done => {
+    t.equal(didLig, false, 'did ligature only once')
+    t.equal(didExpanded, false, 'did ligature before expanded')
+    didLig = true
+    setTimeout(done)
+  }
+  let didExpanded = false
+  const expandedFn = done => {
+    t.equal(didLig, true, 'did ligature before expanded')
+    t.equal(didExpanded, false, 'did expanded only once')
+    didExpanded = true
+    done()
+    t.end()
+  }
+  t.ok(reserve([`l/i/g/${lig}`], ligFn))
+  t.notOk(reserve(['l/i/g/FF'], expandedFn))
+})
+
 t.test('absolute paths and trailing slash', t => {
   let calledA1 = false
   let calledA2 = false

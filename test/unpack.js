@@ -4896,3 +4896,84 @@ t.test('symlink linkpath may not use .. after a path portion', t => {
 
   t.end()
 })
+
+t.test('GHSA-343g-5v7x-x325 linkpath excessively deep', t => {
+  const deep = 'a/'.repeat(1024) + 'x'
+  const data = makeTar([
+    {
+      path: '././@LongLink',
+      type: 'NextFileHasLongLinkpath',
+      size: deep.length + 1,
+    },
+    deep + '\0',
+    {
+      path: 'ln',
+      type: 'SymbolicLink',
+      linkpath: 'p',
+    },
+    {
+      path: 'short',
+      type: 'SymbolicLink',
+      linkpath: 'a/b/c/d/e',
+    },
+    '',
+    '',
+  ])
+
+  const check = (t, cwd, warnings, maxDepth = 1024) => {
+    t.strictSame(warnings.map(([c, w]) => [c, w]), [
+      ['TAR_ENTRY_ERROR', 'linkpath excessively deep'],
+    ].concat(maxDepth < 5
+      ? [['TAR_ENTRY_ERROR', 'linkpath excessively deep']]
+      : []))
+    t.match(warnings[0][2], {
+      entry: ReadEntry,
+      path: 'ln',
+      linkpath: deep,
+      maxDepth,
+    })
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'ln')), { code: 'ENOENT' },
+      'no symlink made with a linkpath that is too deep')
+    if (maxDepth < 5) {
+      t.match(warnings[1][2], {
+        path: 'short',
+        linkpath: 'a/b/c/d/e',
+        maxDepth,
+      })
+      t.strictSame(fs.readdirSync(cwd), [])
+    }
+    t.end()
+  }
+
+  const onwarn = warnings => (c, w, d) => warnings.push([c, w, d])
+
+  t.test('async', t => {
+    const cwd = t.testdir()
+    const warnings = []
+    new Unpack({ cwd, onwarn: onwarn(warnings) })
+      .on('end', () => check(t, cwd, warnings)).end(data)
+  })
+
+  t.test('sync', t => {
+    const cwd = t.testdir()
+    const warnings = []
+    new UnpackSync({ cwd, onwarn: onwarn(warnings) }).end(data)
+    check(t, cwd, warnings)
+  })
+
+  t.test('async set md', t => {
+    const cwd = t.testdir()
+    const warnings = []
+    new Unpack({ cwd, maxDepth: 4, onwarn: onwarn(warnings) })
+      .on('end', () => check(t, cwd, warnings, 4)).end(data)
+  })
+
+  t.test('sync set md', t => {
+    const cwd = t.testdir()
+    const warnings = []
+    new UnpackSync({ cwd, maxDepth: 4, onwarn: onwarn(warnings) }).end(data)
+    check(t, cwd, warnings, 4)
+  })
+
+  t.end()
+})

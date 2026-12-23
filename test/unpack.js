@@ -3455,3 +3455,205 @@ t.test('GHSA-34x7-hfp2-rc4v recognize C:.. in hardlink linkpath', t => {
 
   t.end()
 })
+
+t.test('GHSA-qffp-2rhf-9h96 drive-relative path with .. escape', t => {
+  // drive-relative paths like `C:../x` only expose their '..' portion
+  // once the root is stripped, so they must be rejected as well
+  const dir = t.testdir()
+  const out = path.resolve(dir, 'out')
+  const secretFile = path.resolve(dir, 'secret.txt')
+
+  mkdirp.sync(out)
+  fs.writeFileSync(secretFile, 'ORIGINAL DATA')
+
+  const data = makeTar([
+    {
+      path: 'exploit_hard',
+      type: 'Link',
+      linkpath: 'C:../secret.txt',
+    },
+    {
+      path: 'exploit_hard_bs',
+      type: 'Link',
+      linkpath: 'c:..\\secret.txt',
+    },
+    {
+      path: 'exploit_hard_dbl',
+      type: 'Link',
+      linkpath: 'C:C:../secret.txt',
+    },
+    {
+      path: 'C:../escaped.txt',
+      type: 'File',
+      size: 1,
+    },
+    'a',
+    {
+      path: 'c:..\\escaped_bs.txt',
+      type: 'File',
+      size: 1,
+    },
+    'b',
+    {
+      path: 'C:C:../escaped_dbl.txt',
+      type: 'File',
+      size: 1,
+    },
+    'c',
+    {
+      path: 'C:foo',
+      type: 'File',
+      size: 1,
+    },
+    'd',
+    {
+      path: 'winrootdotslink',
+      type: 'SymbolicLink',
+      linkpath: 'c:..\\foo\\bar',
+    },
+    '',
+    '',
+  ])
+
+  const check = (t, cwd, warnings) => {
+    t.strictSame(warnings, [
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'"],
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'"],
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'"],
+      ['TAR_ENTRY_ERROR', "path contains '..'"],
+      ['TAR_ENTRY_ERROR', "path contains '..'"],
+      ['TAR_ENTRY_ERROR', "path contains '..'"],
+      ['TAR_ENTRY_INFO', 'stripping C: from absolute path'],
+    ])
+
+    // hardlinks should not have been created
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'exploit_hard')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'exploit_hard_bs')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, 'exploit_hard_dbl')))
+
+    // secret file should be untouched
+    t.equal(fs.readFileSync(secretFile, 'utf8'), 'ORIGINAL DATA')
+
+    // nothing written outside of the extraction directory
+    t.throws(() => fs.lstatSync(path.resolve(cwd, '../escaped.txt')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, '../escaped_bs.txt')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, '../escaped_dbl.txt')))
+    t.throws(() => fs.lstatSync(path.resolve(cwd, '..\\escaped_bs.txt')))
+
+    // a drive-relative path without '..' is still extracted with root stripped
+    t.equal(fs.readFileSync(path.resolve(cwd, 'foo'), 'utf8'), 'd')
+
+    // symlinks with drive-relative '..' are left alone, like any
+    // other relative symlink
+    const symPath = path.resolve(cwd, 'winrootdotslink')
+    t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
+    if (!isWindows) {
+      t.equal(normPath(fs.readlinkSync(symPath)), 'c:..\\foo\\bar')
+    }
+    t.end()
+  }
+
+  t.test('async', t => {
+    const warnings = []
+    const cwd = path.resolve(out, 'async')
+    mkdirp.sync(cwd)
+    new Unpack({
+      cwd,
+      onwarn: (c, w) => warnings.push([c, w]),
+    })
+      .on('close', () => check(t, cwd, warnings))
+      .end(data)
+  })
+
+  t.test('sync', t => {
+    const warnings = []
+    const cwd = path.resolve(out, 'sync')
+    mkdirp.sync(cwd)
+    new UnpackSync({
+      cwd,
+      onwarn: (c, w) => warnings.push([c, w]),
+    }).end(data)
+    check(t, cwd, warnings)
+  })
+
+  t.end()
+})
+
+t.test('GHSA-qffp-2rhf-9h96 recognize repeated drive roots with ..', t => {
+  if (process.platform !== 'win32') {
+    process.env.TESTING_TAR_FAKE_PLATFORM = 'win32'
+    t.teardown(() => {
+      delete process.env.TESTING_TAR_FAKE_PLATFORM
+    })
+  }
+  const Unpack = t.mock('../lib/unpack.js', {
+    path: {
+      ...path.win32,
+      win32: path.win32,
+      posix: path.posix,
+    },
+  })
+  const UnpackSync = Unpack.Sync
+
+  const data = makeTar([
+    {
+      type: 'Link',
+      path: 'x',
+      linkpath: 'C:C:../secret.txt',
+    },
+    {
+      type: 'Link',
+      path: 'y',
+      linkpath: 'y:Y:..\\secret.txt',
+    },
+    {
+      type: 'File',
+      path: 'C:C:../x/y/z',
+      size: 1,
+    },
+    'z',
+    {
+      type: 'File',
+      path: 'x:X:..\\y\\z',
+      size: 1,
+    },
+    'x',
+    '',
+    '',
+  ])
+
+  const check = (dir, warnings, t) => {
+    t.strictSame(warnings, [
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'"],
+      ['TAR_ENTRY_ERROR', "linkpath contains '..'"],
+      ['TAR_ENTRY_ERROR', "path contains '..'"],
+      ['TAR_ENTRY_ERROR', "path contains '..'"],
+    ])
+    t.throws(() => fs.lstatSync(`${dir}/x`))
+    t.throws(() => fs.lstatSync(`${dir}/y`))
+    t.end()
+  }
+
+  t.test('async', t => {
+    const warnings = []
+    const dir = t.testdir()
+    new Unpack({
+      cwd: dir,
+      onwarn: (c, w) => warnings.push([c, w]),
+    })
+      .on('close', () => check(dir, warnings, t))
+      .end(data)
+  })
+
+  t.test('sync', t => {
+    const warnings = []
+    const dir = t.testdir()
+    new UnpackSync({
+      cwd: dir,
+      onwarn: (c, w) => warnings.push([c, w]),
+    }).end(data)
+    check(dir, warnings, t)
+  })
+
+  t.end()
+})

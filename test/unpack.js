@@ -3748,7 +3748,7 @@ t.test('GHSA-9ppj-qmqm-q256 drive-relative symlink linkpath variants', t => {
     {
       path: 'a/b/benign',
       type: 'SymbolicLink',
-      linkpath: 'c:x/../y',
+      linkpath: 'c:../y',
     },
     '',
     '',
@@ -3763,7 +3763,7 @@ t.test('GHSA-9ppj-qmqm-q256 drive-relative symlink linkpath variants', t => {
         'C:C:../../x'],
       ['TAR_ENTRY_INFO', 'stripping / from absolute path', undefined],
       ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory', 'c:../x'],
-      ['TAR_ENTRY_INFO', 'stripping c: from absolute linkpath', 'c:x/../y'],
+      ['TAR_ENTRY_INFO', 'stripping c: from absolute linkpath', 'c:../y'],
     ])
 
     // escaping symlinks should not have been created
@@ -3780,7 +3780,7 @@ t.test('GHSA-9ppj-qmqm-q256 drive-relative symlink linkpath variants', t => {
     const symPath = path.resolve(cwd, 'a/b/benign')
     t.ok(fs.lstatSync(symPath).isSymbolicLink(), 'symlink created')
     if (!isWindows) {
-      t.equal(fs.readlinkSync(symPath), 'x/../y')
+      t.equal(fs.readlinkSync(symPath), '../y')
     }
     t.end()
   }
@@ -4431,18 +4431,6 @@ t.test('no linking through a symlink', t => {
     t.test(type, t => {
       const exploit = makeTar([
         {
-          type: 'SymbolicLink',
-          path: 'a/b/up',
-          linkpath: '../..',
-          mode: 0o755,
-        },
-        {
-          type: 'SymbolicLink',
-          path: 'a/b/escape',
-          linkpath: 'up/..',
-          mode: 0o755,
-        },
-        {
           type,
           path: 'exploit',
           linkpath: 'a/b/escape/exploited-file',
@@ -4453,10 +4441,16 @@ t.test('no linking through a symlink', t => {
       ])
       // extract into x, so that a/b/escape lands on the testdir, where
       // the file the archive is after is sitting
-      const setup = t => path.resolve(t.testdir({
-        x: {},
-        'exploited-file': 'original content',
-      }), 'x')
+      const setup = t => {
+        const cwd = path.resolve(t.testdir({
+          x: { a: { b: {} } },
+          'exploited-file': 'original content',
+        }), 'x')
+        // An archive cannot make a symlink that leaves the
+        // directory, so this one is on disk before the extraction.
+        fs.symlinkSync('../../..', cwd + '/a/b/escape', 'junction')
+        return cwd
+      }
       const check = t => {
         fs.writeFileSync(t.testdirName + '/x/exploit', 'pwned')
         t.equal(
@@ -4507,11 +4501,6 @@ t.test('no linking through the advisory symlink chain', t => {
           linkpath: '../..',
         },
         {
-          type: 'SymbolicLink',
-          path: 'a/b/escape',
-          linkpath: 'c/up/../..',
-        },
-        {
           type,
           path: 'exfil',
           linkpath: 'a/b/escape/exploited-file',
@@ -4519,15 +4508,21 @@ t.test('no linking through the advisory symlink chain', t => {
         '',
         '',
       ])
-      const setup = t => path.resolve(t.testdir({
-        x: {},
-        'exploited-file': 'original content',
-      }), 'x')
+      const setup = t => {
+        const cwd = path.resolve(t.testdir({
+          x: { a: { b: {} } },
+          'exploited-file': 'original content',
+        }), 'x')
+        // An archive cannot make a symlink with a '..' after a path
+        // portion, so this one is on disk before the extraction.
+        fs.symlinkSync('c/up/../..', cwd + '/a/b/escape', 'junction')
+        return cwd
+      }
       const check = (t, cwd, warnings) => {
         t.strictSame(warnings, [['TAR_ENTRY_ERROR',
           'TAR_SYMLINK_ERROR: Cannot extract through symbolic link']],
         'refused to link through the symlink chain')
-        t.equal(fs.lstatSync(cwd + '/a/b/escape').isSymbolicLink(), true,
+        t.equal(fs.lstatSync(cwd + '/a/b/c/up').isSymbolicLink(), true,
           'the symlinks of the chain are still extracted')
         // windows resolves the '..' in a symlink target lexically, so the
         // chain only leads out of the extraction directory on posix
@@ -4826,6 +4821,72 @@ t.test('linking through no symlink still works', t => {
 
   t.test('async', t => {
     const cwd = t.testdir()
+    const warnings = []
+    new Unpack({
+      cwd,
+      onwarn: (c, w) => warnings.push([c, w]),
+    }).on('close', () => check(t, cwd, warnings)).end(data)
+  })
+
+  t.end()
+})
+
+// A '..' after a named part of a symlink target goes to the parent of
+// whatever that part is on disk, which may be a symlink the archive made.
+// And an entry path like 'x/.' makes the link 'x', so its target has to be
+// resolved from the directory that 'x' is in.
+t.test('symlink linkpath may not use .. after a path portion', t => {
+  const data = makeTar([
+    {
+      type: 'SymbolicLink',
+      path: 's1',
+      linkpath: '.',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'esc',
+      linkpath: 's1/../outside.txt',
+    },
+    {
+      type: 'SymbolicLink',
+      path: 'dotesc/.',
+      linkpath: '../outside.txt',
+    },
+    '',
+    '',
+  ])
+
+  const setup = t => path.resolve(t.testdir({
+    'outside.txt': 'outside',
+    cwd: {},
+  }), 'cwd')
+
+  const check = (t, cwd, warnings) => {
+    t.strictSame(warnings, [
+      ['TAR_ENTRY_ERROR', "linkpath contains '..' after a path portion"],
+      ['TAR_ENTRY_ERROR', 'linkpath escapes extraction directory'],
+    ])
+    t.equal(fs.lstatSync(cwd + '/s1').isSymbolicLink(), true,
+      'the symlink to the extraction directory is made')
+    t.throws(() => fs.lstatSync(cwd + '/esc'), { code: 'ENOENT' },
+      'no symlink made with .. after a path portion')
+    t.throws(() => fs.lstatSync(cwd + '/dotesc'), { code: 'ENOENT' },
+      'no symlink made that escapes from the directory it is in')
+    t.end()
+  }
+
+  t.test('sync', t => {
+    const cwd = setup(t)
+    const warnings = []
+    new UnpackSync({
+      cwd,
+      onwarn: (c, w) => warnings.push([c, w]),
+    }).end(data)
+    check(t, cwd, warnings)
+  })
+
+  t.test('async', t => {
+    const cwd = setup(t)
     const warnings = []
     new Unpack({
       cwd,
